@@ -4,22 +4,34 @@ const DEBUG = false
 
 const refreshToken = async () => {
 	const url = 'https://accounts.spotify.com/api/token'
+	const body = new URLSearchParams({
+		grant_type: 'refresh_token',
+		refresh_token: config.refresh_token,
+		client_id: config.id,
+	})
 
 	const options = {
 		method: 'POST',
 		headers: {
 			'content-type': 'application/x-www-form-urlencoded',
-			'Authorization': 'Basic ' + (new Buffer.from(config.id + ':' + config.secret).toString('base64'))
+			'Authorization': `Basic ${Buffer.from(`${config.id}:${config.secret}`).toString('base64')}`
 		},
-		body: `grant_type=refresh_token&refresh_token=${config.refresh_token}&client_id=${config.id}`,
+		body,
 	}
 
 	if(DEBUG) console.log('REFRESH TOKEN...', {url,options})
 
-	const res = await fetch(url, options)
+	const res = await fetch(url, { signal: AbortSignal.timeout(15000), ...options })
 	const data = await res.json()
+	if(!res.ok || !data?.access_token) {
+		throw new Error(data?.error_description || data?.error?.message || `Spotify token refresh failed (${res.status})`)
+	}
 
-	if(DEBUG) console.log('TOKEN REFRESHED', {data})
+	if(DEBUG) console.log('TOKEN REFRESHED', {
+		token_type: data.token_type,
+		expires_in: data.expires_in,
+		scope: data.scope,
+	})
 
 	return data
 }
@@ -31,8 +43,11 @@ const getTrackFromPlayer = async (token) => {
 		headers: { 'Authorization': `Bearer ${token}` },
 	}
 
-	const res = await fetch(url, options)
+	const res = await fetch(url, { signal: AbortSignal.timeout(15000), ...options })
 	const data = await res.json()
+	if(!res.ok || !data?.item) {
+		throw new Error(data?.error?.message || `Could not read the currently playing track (${res.status})`)
+	}
 
 	console.log('Song Got')
 	console.log(data.item.name) // %output1%
@@ -51,4 +66,7 @@ const run = async () => {
 	await getTrackFromPlayer(token)
 }
 
-run()
+run().catch(err => {
+	console.error(err.message || err)
+	process.exitCode = 1
+})

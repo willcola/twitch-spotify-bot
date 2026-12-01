@@ -1,206 +1,168 @@
-/**
- * This is an example of a basic node.js script that performs
- * the Authorization Code oAuth2 flow to authenticate against
- * the Spotify Accounts.
- *
- * For more information, read
- * https://developer.spotify.com/documentation/web-api/tutorials/code-flow
- */
+const http = require('node:http')
+const crypto = require('node:crypto')
+const fs = require('node:fs')
+const path = require('node:path')
+const readline = require('node:readline')
 
-var express = require('express');
-var request = require('request');
-var crypto = require('crypto');
-var cors = require('cors');
-var querystring = require('querystring');
-var cookieParser = require('cookie-parser');
-var fs = require('fs');
-var path = require('path');
-var readline = require('readline');
-
-var configPath = path.join(__dirname, 'config.json');
-var redirect_uri = 'http://127.0.0.1:8888/callback'; // Your redirect uri
+const HOST = '127.0.0.1'
+const PORT = 8888
+const REDIRECT_URI = `http://${HOST}:${PORT}/callback`
+const configPath = path.join(__dirname, 'config.json')
+const STATE_COOKIE = 'spotify_auth_state'
+const STATE_TTL_MS = 10 * 60 * 1000
 
 function loadConfig() {
-  if (!fs.existsSync(configPath)) {
-    fs.writeFileSync(configPath, JSON.stringify({}, null, 2));
-    return {};
+  try {
+    return JSON.parse(fs.readFileSync(configPath, 'utf8'))
+  } catch (error) {
+    if (error.code === 'ENOENT') return {}
+    throw new Error(`Could not read config.json: ${error.message}`)
   }
-  return JSON.parse(fs.readFileSync(configPath, 'utf8'));
 }
 
 function saveConfig(config) {
-  fs.writeFileSync(configPath, JSON.stringify(config, null, 2));
+  const tempPath = `${configPath}.${process.pid}.tmp`
+  fs.writeFileSync(tempPath, `${JSON.stringify(config, null, 2)}\n`, { mode: 0o600 })
+  fs.chmodSync(tempPath, 0o600)
+  fs.renameSync(tempPath, configPath)
+  fs.chmodSync(configPath, 0o600)
 }
 
 function prompt(question) {
-  var rl = readline.createInterface({ input: process.stdin, output: process.stdout });
-  return new Promise(function(resolve) {
-    rl.question(question, function(answer) {
-      rl.close();
-      resolve(answer.trim());
-    });
-  });
-}
-
-async function getToken(code, clientId, clientSecret) {
-  var url = 'https://accounts.spotify.com/api/token';
-  var options = {
-    method: 'POST',
-    headers: {
-      'content-type': 'application/x-www-form-urlencoded',
-      'Authorization': 'Basic ' + (Buffer.from(clientId + ':' + clientSecret).toString('base64'))
-    },
-    body: 'code=' + encodeURIComponent(code) +
-      '&redirect_uri=' + encodeURIComponent(redirect_uri) +
-      '&grant_type=authorization_code',
-  };
-
-  var res = await fetch(url, options);
-  return res.json();
+  const rl = readline.createInterface({ input: process.stdin, output: process.stdout })
+  return new Promise(resolve => rl.question(question, answer => {
+    rl.close()
+    resolve(answer.trim())
+  }))
 }
 
 async function ensureCredentials() {
-  var config = loadConfig();
-  var updated = false;
-
-  if (!config.id) {
-    config.id = await prompt('Spotify Client ID: ');
-    updated = true;
-  }
-  if (!config.secret) {
-    config.secret = await prompt('Spotify Client Secret: ');
-    updated = true;
-  }
-
-  if (updated) {
-    saveConfig(config);
-  }
-
-  return config;
+  const config = loadConfig()
+  if (!config.id) config.id = await prompt('Spotify Client ID: ')
+  if (!config.secret) config.secret = await prompt('Spotify Client Secret: ')
+  if (!config.id || !config.secret) throw new Error('Spotify Client ID and Client Secret are required.')
+  saveConfig(config)
+  return config
 }
 
+async function getToken(code, clientId, clientSecret) {
+  const body = new URLSearchParams({
+    code,
+    redirect_uri: REDIRECT_URI,
+    grant_type: 'authorization_code',
+  })
+  const response = await fetch('https://accounts.spotify.com/api/token', {
+    method: 'POST',
+    headers: {
+      'content-type': 'application/x-www-form-urlencoded',
+      Authorization: `Basic ${Buffer.from(`${clientId}:${clientSecret}`).toString('base64')}`,
+    },
+    body,
+    signal: AbortSignal.timeout(15000),
+  })
+  const data = await response.json()
+  if (!response.ok) throw new Error(data.error_description || data.error || `Spotify returned ${response.status}`)
+  return data
+}
 
-const generateRandomString = (length) => {
-  let d = new Date().getTime()
-  return 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, (c) => {
-    const r = (d + Math.random() * 16) % 16 | 0
-    d = Math.floor(d / 16)
-    return (c === 'x' ? r : (r & 0x3 | 0x8)).toString(16)
+function send(res, status, message, headers = {}) {
+  res.writeHead(status, {
+    'Content-Type': 'text/plain; charset=utf-8',
+    'Cache-Control': 'no-store',
+    'X-Content-Type-Options': 'nosniff',
+    'Content-Security-Policy': "default-src 'none'; frame-ancestors 'none'",
+    'Referrer-Policy': 'no-referrer',
+    ...headers,
+  })
+  res.end(message)
+}
+
+function getCookie(req, name) {
+  const cookieHeader = req.headers.cookie || ''
+  for (const part of cookieHeader.split(';')) {
+    const [key, ...valueParts] = part.trim().split('=')
+    if (key === name) return valueParts.join('=')
+  }
+  return ''
+}
+
+function safeEqual(left, right) {
+  const leftBuffer = Buffer.from(left)
+  const rightBuffer = Buffer.from(right)
+  return leftBuffer.length === rightBuffer.length && crypto.timingSafeEqual(leftBuffer, rightBuffer)
+}
+
+async function start() {
+  const config = await ensureCredentials()
+  let pendingState = null
+  let stateExpiresAt = 0
+
+  const server = http.createServer(async (req, res) => {
+    const requestUrl = new URL(req.url, `http://${HOST}:${PORT}`)
+
+    if (req.method === 'GET' && requestUrl.pathname === '/login') {
+      pendingState = crypto.randomBytes(32).toString('hex')
+      stateExpiresAt = Date.now() + STATE_TTL_MS
+      const authorizeUrl = new URL('https://accounts.spotify.com/authorize')
+      authorizeUrl.search = new URLSearchParams({
+        response_type: 'code',
+        client_id: config.id,
+        scope: ['user-read-playback-state', 'user-modify-playback-state', 'user-read-currently-playing'].join(' '),
+        redirect_uri: REDIRECT_URI,
+        state: pendingState,
+      }).toString()
+      res.writeHead(302, {
+        Location: authorizeUrl.toString(),
+        'Cache-Control': 'no-store',
+        'Set-Cookie': `${STATE_COOKIE}=${pendingState}; HttpOnly; SameSite=Lax; Path=/callback; Max-Age=600`,
+        'Referrer-Policy': 'no-referrer',
+      })
+      res.end()
+      return
+    }
+
+    if (req.method === 'GET' && requestUrl.pathname === '/callback') {
+      const state = requestUrl.searchParams.get('state') || ''
+      const cookieState = getCookie(req, STATE_COOKIE)
+      const valid = Boolean(pendingState && Date.now() <= stateExpiresAt && state && cookieState &&
+        safeEqual(state, pendingState) && safeEqual(cookieState, pendingState))
+      pendingState = null
+      stateExpiresAt = 0
+      const clearCookie = `${STATE_COOKIE}=; HttpOnly; SameSite=Lax; Path=/callback; Max-Age=0`
+      if (!valid) {
+        send(res, 400, 'Authorization failed: invalid or expired state.', { 'Set-Cookie': clearCookie })
+        return
+      }
+      const code = requestUrl.searchParams.get('code')
+      if (!code) {
+        send(res, 400, 'Authorization failed.', { 'Set-Cookie': clearCookie })
+        return
+      }
+      try {
+        const tokenData = await getToken(code, config.id, config.secret)
+        if (!tokenData.refresh_token) throw new Error('Spotify did not return a refresh token.')
+        const updatedConfig = { ...loadConfig(), refresh_token: tokenData.refresh_token }
+        delete updatedConfig.code
+        saveConfig(updatedConfig)
+        send(res, 200, 'Authorization successful. Refresh token saved to config.json.', { 'Set-Cookie': clearCookie })
+        console.log('Refresh token saved to config.json')
+      } catch (error) {
+        console.error('Spotify authorization failed:', error.message)
+        send(res, 502, 'Authorization failed while exchanging the code with Spotify.', { 'Set-Cookie': clearCookie })
+      }
+      return
+    }
+
+    send(res, 404, 'Not found.')
+  })
+
+  server.listen(PORT, HOST, () => {
+    console.log(`Listening on http://${HOST}:${PORT}`)
+    console.log('Open http://127.0.0.1:8888/login to authorize with Spotify.')
   })
 }
 
-var stateKey = 'spotify_auth_state';
-
-async function start() {
-  var config = await ensureCredentials();
-  var client_id = config.id;
-  var client_secret = config.secret;
-
-  var app = express();
-
-app.use(express.static(__dirname + '/public'))
-   .use(cors())
-   .use(cookieParser());
-
-app.get('/login', function(req, res) {
-
-  var state = generateRandomString(16);
-  res.cookie(stateKey, state);
-
-  // your application requests authorization
-  const scopes = [
-    'user-read-playback-state',
-    'user-modify-playback-state',
-    'user-read-currently-playing',
-    'app-remote-control',
-    'streaming',
-    'playlist-read-private',
-    'playlist-read-collaborative',
-    'playlist-modify-private',
-    'playlist-modify-public',
-    'user-follow-modify',
-    'user-follow-read',
-    'user-read-playback-position',
-    'user-top-read',
-    'user-read-recently-played',
-    'user-library-modify',
-    'user-library-read',
-  ]
-  var scope = scopes.join(' ');
-  res.redirect('https://accounts.spotify.com/authorize?' +
-    querystring.stringify({
-      response_type: 'code',
-      client_id: client_id,
-      scope: scope,
-      redirect_uri: redirect_uri,
-      state: state
-    }));
-});
-
-app.get('/callback', async function(req, res) {
-
-  // your application requests refresh and access tokens
-  // after checking the state parameter
-
-  var code = req.query.code || null;
-
-  if (code) {
-    var config = loadConfig();
-    config.code = code;
-    saveConfig(config);
-
-    try {
-      var tokenData = await getToken(code, client_id, client_secret);
-      if (tokenData.refresh_token) {
-        config.refresh_token = tokenData.refresh_token;
-        saveConfig(config);
-        console.log('Refresh token saved to config.json');
-        res.send('Authorization successful. Refresh token saved to config.json.');
-        return;
-      }
-      console.log('Failed to get refresh token:', tokenData);
-      res.status(400).send('Authorization code saved but failed to get refresh token.');
-      return;
-    } catch (err) {
-      console.log('Error getting refresh token:', err);
-      res.status(500).send('Authorization code saved but error exchanging for tokens.');
-      return;
-    }
-  }
-  console.log('Authorization failed');
-  res.status(400).send('Authorization failed');
-});
-
-app.get('/refresh_token', function(req, res) {
-
-  var refresh_token = req.query.refresh_token;
-  var authOptions = {
-    url: 'https://accounts.spotify.com/api/token',
-    headers: { 
-      'content-type': 'application/x-www-form-urlencoded',
-      'Authorization': 'Basic ' + (new Buffer.from(client_id + ':' + client_secret).toString('base64')) 
-    },
-    form: {
-      grant_type: 'refresh_token',
-      refresh_token: refresh_token
-    },
-    json: true
-  };
-
-  request.post(authOptions, function(error, response, body) {
-    if (!error && response.statusCode === 200) {
-      var access_token = body.access_token,
-          refresh_token = body.refresh_token;
-      res.send({
-        'access_token': access_token,
-        'refresh_token': refresh_token
-      });
-    }
-  });
-});
-
-  console.log('Listening on 8888');
-  app.listen(8888);
-}
-
-start();
+start().catch(error => {
+  console.error(error.message)
+  process.exitCode = 1
+})

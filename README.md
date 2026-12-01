@@ -80,11 +80,7 @@ Open a terminal in the folder. On Windows, you can do this by typing "cmd" in th
 
 ![img](/docs/Screenshot%202026-05-29%20112931.png?raw=true "")
 
-In the terminal, run:
-
-    npm install
-
-This installs the bot's dependencies.
+The bot uses Node.js built-in modules, so there are no third-party packages to install.
 
 Then run:
 
@@ -92,13 +88,15 @@ Then run:
 
 You will be prompted to enter the Client ID and Client Secret from your Spotify application.
 
-Once that's done, open:
+The authorization helper only listens on your own computer at `127.0.0.1:8888`. Once it is running, open:
 
     http://localhost:8888/login
 
 and authenticate with Spotify.
 
 Your terminal should look like this once you've successfully authenticated.
+
+The Spotify client ID, client secret, and refresh token are stored in `config.json`, which is excluded from Git and written with owner-only permissions where the operating system supports them. Keep this file private and do not share or commit it. The helper uses a short-lived, single-use OAuth state value to validate the callback.
 
 ![img](/docs/Screenshot%202026-05-29%20113807.png?raw=true "")
 

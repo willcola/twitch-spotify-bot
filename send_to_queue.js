@@ -54,7 +54,7 @@ const spotifyFetch = async (url, options = {}) => {
 		let res
 		let text = ''
 		try {
-			res = await fetch(url, { ...options, headers })
+			res = await fetch(url, { signal: AbortSignal.timeout(15000), ...options, headers })
 			text = await res.text()
 		} catch(err) {
 			lastMessage = err.message
@@ -191,8 +191,17 @@ const searchTrackWithArtistFallback = async (token, parts) => {
 	return searchTrackByParts(token, { track: freeText, artist: null })
 }
 const isYouTubeUrl = (input) => {
-	const normalized = normalizeInput(input)
-	return /(?:youtube\.com\/watch\?v=|youtu\.be\/|youtube\.com\/shorts\/)/i.test(normalized)
+	try {
+		const url = new URL(normalizeInput(input))
+		if(url.protocol !== 'https:') return false
+		const host = url.hostname.toLowerCase().replace(/^www\./, '')
+		if(host === 'youtu.be') return Boolean(url.pathname.slice(1))
+		if(host !== 'youtube.com' && host !== 'm.youtube.com') return false
+		return (url.pathname === '/watch' && Boolean(url.searchParams.get('v'))) ||
+			(url.pathname.startsWith('/shorts/') && Boolean(url.pathname.split('/')[2]))
+	} catch {
+		return false
+	}
 }
 const getYouTubeTitle = async (url) => {
 	const oembedUrl = `https://www.youtube.com/oembed?${new URLSearchParams({
@@ -202,7 +211,7 @@ const getYouTubeTitle = async (url) => {
 
 	if(DEBUG) console.log('FETCHING YOUTUBE OEMBED...', { url: oembedUrl })
 
-	const res = await fetch(oembedUrl)
+	const res = await fetch(oembedUrl, { signal: AbortSignal.timeout(10000) })
 	if(!res.ok) {
 		if(DEBUG) console.log('YOUTUBE OEMBED FAILED:', res.status)
 		return null
@@ -237,15 +246,20 @@ const parseYouTubeTitle = (title) => {
 	return { track: trimmed, artist: null }
 }
 const getTrackIdFromUrl = (url) => {
-	let sanitized = normalizeInput(url)
-	sanitized = sanitized.replace(/["'<>]/g, '').replace(/\s/g, '')
-	const match = sanitized.match(/track[:/]([a-zA-Z0-9]{22})/)
-	if(!match) return
+	const normalized = normalizeInput(url)
+	const uriMatch = normalized.match(/^spotify:track:([a-zA-Z0-9]{22})$/)
+	if(uriMatch) return uriMatch[1]
 
-	const trackId = match[1]
-	if(!/^[a-zA-Z0-9]{22}$/.test(trackId)) throw new Error({message: 'invalid trackId...', trackId})
-
-	return trackId
+	try {
+		const parsed = new URL(normalized)
+		if(parsed.protocol !== 'https:') return
+		const host = parsed.hostname.toLowerCase().replace(/^www\./, '')
+		if(host !== 'open.spotify.com') return
+		const match = parsed.pathname.match(/^\/track\/([a-zA-Z0-9]{22})\/?$/)
+		return match?.[1]
+	} catch {
+		return
+	}
 }
 const resolveTrackId = async (token, input) => {
 	const trackId = getTrackIdFromUrl(input)
@@ -275,14 +289,19 @@ const resolveTrackId = async (token, input) => {
 }
 const refreshToken = async () => {
 	const url = 'https://accounts.spotify.com/api/token'
+	const body = new URLSearchParams({
+		grant_type: 'refresh_token',
+		refresh_token: config.refresh_token,
+		client_id: config.id,
+	})
 
 	const options = {
 		method: 'POST',
 		headers: {
 			'content-type': 'application/x-www-form-urlencoded',
-			'Authorization': 'Basic ' + (new Buffer.from(config.id + ':' + config.secret).toString('base64'))
+			'Authorization': `Basic ${Buffer.from(`${config.id}:${config.secret}`).toString('base64')}`
 		},
-		body: `grant_type=refresh_token&refresh_token=${config.refresh_token}&client_id=${config.id}`,
+		body,
 	}
 
 	if(DEBUG) console.log('REFRESH TOKEN...', { url })
@@ -328,8 +347,10 @@ const getDeviceId = async (token) => {
 	return deviceId
 }
 const addSongToQueue = async (token, deviceId, trackId='6oRVdEIoIzZCbay6vDDSwf') => {
-	const uri = encodeURI(`spotify:track:${trackId}`)
-	const url = `https://api.spotify.com/v1/me/player/queue?uri=${uri}&device_id=${deviceId}`
+	const url = `https://api.spotify.com/v1/me/player/queue?${new URLSearchParams({
+		uri: `spotify:track:${trackId}`,
+		device_id: deviceId,
+	})}`
 
 	const options = {
 		method: 'POST',
